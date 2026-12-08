@@ -2,6 +2,7 @@ require 'base64'
 require 'fileutils'
 require 'json'
 require 'net/http'
+require 'openssl'
 require 'uri'
 require 'plist'
 
@@ -11,8 +12,27 @@ APP_BUNDLE_ID = "com.jeffreyparker.memorialhillweathergemini"
 APP_NAME      = "Memorial Hill Weather (Gemini)"
 TESTER_EMAIL  = "jeffrey.x.parker@gmail.com"
 
+def generate_asc_jwt(key_id, issuer_id, pem_content)
+  ec      = OpenSSL::PKey::EC.new(pem_content)
+  header  = { alg: "ES256", kid: key_id, typ: "JWT" }
+  now     = Time.now.to_i
+  payload = { iss: issuer_id, iat: now - 10, exp: now + 1100, aud: "appstoreconnect-v1" }
+
+  b64_h = Base64.urlsafe_encode64(JSON.generate(header), padding: false)
+  b64_p = Base64.urlsafe_encode64(JSON.generate(payload), padding: false)
+  input = "#{b64_h}.#{b64_p}"
+
+  der_sig = ec.dsa_sign_asn1(OpenSSL::Digest::SHA256.digest(input))
+  asn1    = OpenSSL::ASN1.decode(der_sig)
+  r_hex   = asn1.value[0].value.to_s(16).rjust(64, '0')
+  s_hex   = asn1.value[1].value.to_s(16).rjust(64, '0')
+  b64_s   = Base64.urlsafe_encode64([r_hex + s_hex].pack('H*'), padding: false)
+
+  "#{input}.#{b64_s}"
+end
+
 def asc_request(method, path, token, body = nil)
-  uri = URI("https://api.appstoreconnect.apple.com#{path}")
+  uri  = URI("https://api.appstoreconnect.apple.com#{path}")
   http = Net::HTTP.new(uri.host, uri.port)
   http.use_ssl = true
   req_class = { get: Net::HTTP::Get, post: Net::HTTP::Post, patch: Net::HTTP::Patch }.fetch(method)
@@ -35,7 +55,12 @@ platform :ios do
     key_id      = ENV.fetch("ASC_KEY_ID").strip
     issuer_id   = ENV.fetch("ASC_ISSUER_ID").strip
     key_content = ENV.fetch("ASC_KEY_CONTENT").strip
-    raw_pem     = Base64.decode64(key_content)
+
+    raw_pem = if key_content.include?("BEGIN")
+                key_content.gsub("\\n", "\n")
+              else
+                Base64.decode64(key_content.gsub(/\s+/, ""))
+              end
 
     key_path = "/tmp/AuthKey_#{key_id}.p8"
     File.write(key_path, raw_pem)
@@ -44,53 +69,56 @@ platform :ios do
     api_key = app_store_connect_api_key(
       key_id: key_id,
       issuer_id: issuer_id,
-      filepath: key_path,
+      key_filepath: key_path,
       in_house: false
     )
 
-    token_obj = Spaceship::ConnectAPI::Token.from(hash: api_key)
-    Spaceship::ConnectAPI.token = token_obj
+    jwt = generate_asc_jwt(key_id, issuer_id, raw_pem)
 
-    # 1. Ensure Bundle ID exists & auto-read Apple Developer Team ID (seedId)
-    _, bundle_res = asc_request(:get, "/v1/bundleIds?filter[identifier]=#{APP_BUNDLE_ID}", token_obj.text)
-    bundle_data = (bundle_res["data"] || []).find { |b| b.dig("attributes", "identifier") == APP_BUNDLE_ID }
-
-    unless bundle_data
-      UI.message("Registering Bundle ID #{APP_BUNDLE_ID}...")
-      c_code, c_res = asc_request(:post, "/v1/bundleIds", token_obj.text, {
-        data: {
-          type: "bundleIds",
-          attributes: { identifier: APP_BUNDLE_ID, name: "Memorial Hill Weather Gemini", platform: "IOS" }
-        }
-      })
-      UI.user_error!("Failed to register Bundle ID: #{c_res}") if c_code >= 300
-      bundle_data = c_res["data"]
+    app_code, app_res = asc_request(:get, "/v1/apps?filter[bundleId]=#{APP_BUNDLE_ID}", jwt)
+    if app_code == 401
+      UI.user_error!("App Store Connect rejected API key authentication (401). Check ASC_KEY_ID, ASC_ISSUER_ID, and ASC_KEY_CONTENT.")
     end
+    app_data = (app_res["data"] || []).first
 
     detected_team_id = ENV["APPLE_TEAM_ID"].to_s.strip
-    detected_team_id = bundle_data.dig("attributes", "seedId").to_s if detected_team_id.empty?
-    UI.message("Using Apple Team ID: #{detected_team_id}")
+    b_code, bundle_res = asc_request(:get, "/v1/bundleIds?filter[identifier]=#{APP_BUNDLE_ID}", jwt)
+    if b_code == 200
+      bundle_data = (bundle_res["data"] || []).find { |b| b.dig("attributes", "identifier") == APP_BUNDLE_ID }
+      unless bundle_data
+        UI.message("Registering Bundle ID #{APP_BUNDLE_ID}...")
+        c_code, c_res = asc_request(:post, "/v1/bundleIds", jwt, {
+          data: {
+            type: "bundleIds",
+            attributes: { identifier: APP_BUNDLE_ID, name: "Memorial Hill Weather Gemini", platform: "IOS" }
+          }
+        })
+        UI.user_error!("Failed to register Bundle ID: #{c_res}") if c_code >= 300
+        bundle_data = c_res["data"]
+      end
+      detected_team_id = bundle_data.dig("attributes", "seedId").to_s if detected_team_id.empty?
+    elsif b_code == 403
+      UI.important("API Key #{key_id} returned 403 on /v1/bundleIds (Team Key role is 'App Manager' rather than 'Admin').")
+      if detected_team_id.empty?
+        UI.user_error!(
+          "Apple requires an 'Admin' Team Key (not 'App Manager') for CI code signing. " \
+          "Generate an 'Admin' Team Key in App Store Connect and update ASC_KEY_ID + ASC_KEY_CONTENT in GitHub Secrets."
+        )
+      end
+    end
 
-    # 2. Verify App record exists in App Store Connect
-    _, app_res = asc_request(:get, "/v1/apps?filter[bundleId]=#{APP_BUNDLE_ID}", token_obj.text)
-    app_data = (app_res["data"] || []).first
     unless app_data
       UI.user_error!(
-        "Bundle ID '#{APP_BUNDLE_ID}' is registered! Create the app shell in App Store Connect " \
-        "(Apps -> '+' -> New App -> iOS -> Name: '#{APP_NAME}' -> Bundle ID: '#{APP_BUNDLE_ID}'), then Re-run jobs!"
+        "App record for '#{APP_BUNDLE_ID}' not found in App Store Connect! " \
+        "Open https://appstoreconnect.apple.com/apps -> '+' -> New App -> iOS -> " \
+        "Name: '#{APP_NAME}' -> Bundle ID: '#{APP_BUNDLE_ID}' -> SKU: 'memorialhillgemini' -> Create, then Re-run jobs!"
       )
     end
     app_id = app_data["id"]
-
-    # 3. Monotonic build number
-    increment_build_number(
-      build_number: Time.now.utc.strftime("%Y%m%d%H%M"),
-      xcodeproj: xcodeproj
-    )
+    UI.message("Found App ID #{app_id} | Using Apple Team ID: #{detected_team_id}")
 
     ipa_path = nil
 
-    # 4. Build & Sign via Xcode Cloud-Managed Automatic Signing (with manual cert/sigh fallback)
     begin
       build_dir    = File.join(repo_root, "build")
       FileUtils.mkdir_p(build_dir)
@@ -109,6 +137,10 @@ platform :ios do
           <string>automatic</string>
           <key>teamID</key>
           <string>#{detected_team_id}</string>
+          <key>uploadSymbols</key>
+          <true/>
+          <key>manageAppVersionAndBuildNumber</key>
+          <false/>
           <key>destination</key>
           <string>export</string>
         </dict>
@@ -174,7 +206,6 @@ platform :ios do
       )
     end
 
-    # 5. Upload IPA to TestFlight
     upload_to_testflight(
       api_key: api_key,
       ipa: ipa_path,
@@ -183,14 +214,13 @@ platform :ios do
       changelog: "Memorial Hill Weather (Gemini) - Backyard station iOS app with forecast model selector."
     )
 
-    # 6. Invite jeffrey.x.parker@gmail.com to TestFlight
-    fresh_token = Spaceship::ConnectAPI::Token.from(hash: api_key).text
-    _, groups_res = asc_request(:get, "/v1/apps/#{app_id}/betaGroups", fresh_token)
+    fresh_jwt = generate_asc_jwt(key_id, issuer_id, raw_pem)
+    _, groups_res = asc_request(:get, "/v1/apps/#{app_id}/betaGroups", fresh_jwt)
     groups = groups_res["data"] || []
 
     internal_group = groups.find { |g| g.dig("attributes", "isInternalGroup") == true }
     unless internal_group
-      _, created_grp = asc_request(:post, "/v1/betaGroups", fresh_token, {
+      _, created_grp = asc_request(:post, "/v1/betaGroups", fresh_jwt, {
         data: {
           type: "betaGroups",
           attributes: { name: "Memorial Hill Internal", isInternalGroup: true, hasAccessToAllBuilds: true },
@@ -203,7 +233,7 @@ platform :ios do
     invited = false
     if internal_group
       grp_id = internal_group["id"]
-      t_code, _ = asc_request(:post, "/v1/betaTesters", fresh_token, {
+      t_code, _ = asc_request(:post, "/v1/betaTesters", fresh_jwt, {
         data: {
           type: "betaTesters",
           attributes: { email: TESTER_EMAIL, firstName: "Jeff", lastName: "Parker" },
@@ -214,10 +244,10 @@ platform :ios do
         invited = true
         UI.success("Instant Internal TestFlight invite sent to #{TESTER_EMAIL}!")
       else
-        _, ex_res = asc_request(:get, "/v1/betaTesters?filter[email]=#{URI.encode_www_form_component(TESTER_EMAIL)}", fresh_token)
+        _, ex_res = asc_request(:get, "/v1/betaTesters?filter[email]=#{URI.encode_www_form_component(TESTER_EMAIL)}", fresh_jwt)
         ex_tester = (ex_res["data"] || []).first
         if ex_tester
-          r_code, _ = asc_request(:post, "/v1/betaGroups/#{grp_id}/relationships/betaTesters", fresh_token, {
+          r_code, _ = asc_request(:post, "/v1/betaGroups/#{grp_id}/relationships/betaTesters", fresh_jwt, {
             data: [{ type: "betaTesters", id: ex_tester["id"] }]
           })
           invited = (r_code < 300)
@@ -229,7 +259,7 @@ platform :ios do
     unless invited
       ext_group = groups.find { |g| g.dig("attributes", "isInternalGroup") == false }
       unless ext_group
-        _, created_ext = asc_request(:post, "/v1/betaGroups", fresh_token, {
+        _, created_ext = asc_request(:post, "/v1/betaGroups", fresh_jwt, {
           data: {
             type: "betaGroups",
             attributes: { name: "Backyard Testers", isInternalGroup: false },
@@ -239,7 +269,7 @@ platform :ios do
         ext_group = created_ext["data"]
       end
       if ext_group
-        asc_request(:post, "/v1/betaTesters", fresh_token, {
+        asc_request(:post, "/v1/betaTesters", fresh_jwt, {
           data: {
             type: "betaTesters",
             attributes: { email: TESTER_EMAIL, firstName: "Jeff", lastName: "Parker" },
