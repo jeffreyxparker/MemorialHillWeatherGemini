@@ -1,0 +1,12 @@
+*.p8
+*.cer
+*.mobileprovision
+*.ipa
+*.dSYM.zip
+.env
+build/
+DerivedData/
+fastlane/report.xml
+fastlane/README.md
+fastlane/test_output/
+.DS_Store

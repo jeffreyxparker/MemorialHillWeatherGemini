@@ -3,7 +3,7 @@ import Foundation
 enum StationConfig {
     // Locked single location: Memorial Hill Backyard Weather Station (Midway, UT)
     static let locationName = "Memorial Hill"
-    static let subtitle = "Backyard Station • Midway, UT"
+    static let subtitle = "Memorial Hill Weather (Gemini) • Midway, UT"
     static let latitude = 40.5065
     static let longitude = -111.4610
     static let elevationFt = 5680

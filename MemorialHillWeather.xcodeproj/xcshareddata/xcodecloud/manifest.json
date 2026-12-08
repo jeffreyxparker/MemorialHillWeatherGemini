@@ -1,0 +1,9 @@
+{
+  "id" : "b852b289-4b01-4305-8444-cc3287bcbfd6",
+  "targets" : [
+    {
+      "id" : "10a50b2f-f2d9-41ba-bc30-9f91a3b0b405",
+      "name" : "MemorialHillWeather"
+    }
+  ]
+}

@@ -285,7 +285,7 @@ struct WeatherDashboardView: View {
 
     private func stationFooter(_ snap: WeatherSnapshot) -> some View {
         VStack(spacing: 4) {
-            Text("Memorial Hill Weather Station • Midway, Utah")
+            Text("Memorial Hill Weather (Gemini) • Midway, Utah")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.white.opacity(0.75))
             Text("Model: \(viewModel.selectedModel.displayName) • Updated \(snap.station.updatedAt.formatted(date: .omitted, time: .shortened))")

@@ -1,4 +1,4 @@
-name: Build & Deploy to TestFlight
+name: Build & Deploy Memorial Hill Weather (Gemini)
 
 on:
   push:
@@ -26,13 +26,11 @@ jobs:
           ruby-version: '3.2'
           bundler-cache: true
 
-      - name: Build IPA, Upload to TestFlight & Send Invite to jeffrey.x.parker@gmail.com
+      - name: Build IPA, Upload to TestFlight & Invite jeffrey.x.parker@gmail.com
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_CONTENT: ${{ secrets.ASC_KEY_CONTENT }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_ID_EMAIL: "jeffrey.x.parker@gmail.com"
-          FASTLANE_APPLE_APPLICATION_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           bundle exec fastlane ios beta

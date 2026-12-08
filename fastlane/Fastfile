@@ -1,65 +1,253 @@
+require 'base64'
+require 'fileutils'
+require 'json'
+require 'net/http'
+require 'uri'
+require 'plist'
+
 default_platform(:ios)
 
+APP_BUNDLE_ID = "com.jeffreyparker.memorialhillweathergemini"
+APP_NAME      = "Memorial Hill Weather (Gemini)"
+TESTER_EMAIL  = "jeffrey.x.parker@gmail.com"
+
+def asc_request(method, path, token, body = nil)
+  uri = URI("https://api.appstoreconnect.apple.com#{path}")
+  http = Net::HTTP.new(uri.host, uri.port)
+  http.use_ssl = true
+  req_class = { get: Net::HTTP::Get, post: Net::HTTP::Post, patch: Net::HTTP::Patch }.fetch(method)
+  req = req_class.new(uri)
+  req["Authorization"] = "Bearer #{token}"
+  req["Content-Type"]  = "application/json"
+  req.body = JSON.generate(body) if body
+  res = http.request(req)
+  parsed = res.body && !res.body.empty? ? JSON.parse(res.body) : {}
+  [res.code.to_i, parsed]
+end
+
 platform :ios do
-  desc "Build Memorial Hill Weather, upload to TestFlight, and invite jeffrey.x.parker@gmail.com"
+  desc "Build Memorial Hill Weather (Gemini), upload to TestFlight, and invite jeffrey.x.parker@gmail.com"
   lane :beta do
     setup_ci if ENV['CI']
 
+    repo_root   = File.expand_path("..", __dir__)
+    xcodeproj   = File.join(repo_root, "MemorialHillWeatherGemini.xcodeproj")
+    key_id      = ENV.fetch("ASC_KEY_ID").strip
+    issuer_id   = ENV.fetch("ASC_ISSUER_ID").strip
+    key_content = ENV.fetch("ASC_KEY_CONTENT").strip
+    raw_pem     = Base64.decode64(key_content)
+
+    key_path = "/tmp/AuthKey_#{key_id}.p8"
+    File.write(key_path, raw_pem)
+    File.chmod(0600, key_path)
+
     api_key = app_store_connect_api_key(
-      key_id: ENV.fetch("ASC_KEY_ID"),
-      issuer_id: ENV.fetch("ASC_ISSUER_ID"),
-      key_content: ENV.fetch("ASC_KEY_CONTENT"),
-      is_key_content_base64: true
+      key_id: key_id,
+      issuer_id: issuer_id,
+      filepath: key_path,
+      in_house: false
     )
 
-    # Automatically creates the App ID on Apple Developer Portal & App Store Connect if needed
-    produce(
-      username: ENV["APPLE_ID_EMAIL"] || "jeffrey.x.parker@gmail.com",
-      app_identifier: "com.jeffreyparker.memorialhillweather",
-      app_name: "Memorial Hill Weather",
-      team_id: ENV.fetch("APPLE_TEAM_ID"),
-      skip_itc: false
-    ) rescue UI.message("App already exists in App Store Connect — continuing.")
+    token_obj = Spaceship::ConnectAPI::Token.from(hash: api_key)
+    Spaceship::ConnectAPI.token = token_obj
 
-    # Ephemeral signing certificate & provisioning profile creation via App Store Connect API
-    cert(api_key: api_key, team_id: ENV.fetch("APPLE_TEAM_ID"))
-    sigh(
-      api_key: api_key,
-      app_identifier: "com.jeffreyparker.memorialhillweather",
-      team_id: ENV.fetch("APPLE_TEAM_ID")
-    )
+    # 1. Ensure Bundle ID exists & auto-read Apple Developer Team ID (seedId)
+    _, bundle_res = asc_request(:get, "/v1/bundleIds?filter[identifier]=#{APP_BUNDLE_ID}", token_obj.text)
+    bundle_data = (bundle_res["data"] || []).find { |b| b.dig("attributes", "identifier") == APP_BUNDLE_ID }
 
-    update_code_signing_settings(
-      use_automatic_signing: false,
-      path: "MemorialHillWeather.xcodeproj",
-      team_id: ENV.fetch("APPLE_TEAM_ID"),
-      bundle_identifier: "com.jeffreyparker.memorialhillweather",
-      code_sign_identity: "Apple Distribution",
-      profile_name: lane_context[SharedValues::SIGH_NAME]
-    )
+    unless bundle_data
+      UI.message("Registering Bundle ID #{APP_BUNDLE_ID}...")
+      c_code, c_res = asc_request(:post, "/v1/bundleIds", token_obj.text, {
+        data: {
+          type: "bundleIds",
+          attributes: { identifier: APP_BUNDLE_ID, name: "Memorial Hill Weather Gemini", platform: "IOS" }
+        }
+      })
+      UI.user_error!("Failed to register Bundle ID: #{c_res}") if c_code >= 300
+      bundle_data = c_res["data"]
+    end
 
+    detected_team_id = ENV["APPLE_TEAM_ID"].to_s.strip
+    detected_team_id = bundle_data.dig("attributes", "seedId").to_s if detected_team_id.empty?
+    UI.message("Using Apple Team ID: #{detected_team_id}")
+
+    # 2. Verify App record exists in App Store Connect
+    _, app_res = asc_request(:get, "/v1/apps?filter[bundleId]=#{APP_BUNDLE_ID}", token_obj.text)
+    app_data = (app_res["data"] || []).first
+    unless app_data
+      UI.user_error!(
+        "Bundle ID '#{APP_BUNDLE_ID}' is registered! Create the app shell in App Store Connect " \
+        "(Apps -> '+' -> New App -> iOS -> Name: '#{APP_NAME}' -> Bundle ID: '#{APP_BUNDLE_ID}'), then Re-run jobs!"
+      )
+    end
+    app_id = app_data["id"]
+
+    # 3. Monotonic build number
     increment_build_number(
-      build_number: ENV["GITHUB_RUN_NUMBER"] || Time.now.strftime("%Y%m%d%H%M"),
-      xcodeproj: "MemorialHillWeather.xcodeproj"
+      build_number: Time.now.utc.strftime("%Y%m%d%H%M"),
+      xcodeproj: xcodeproj
     )
 
-    build_app(
-      project: "MemorialHillWeather.xcodeproj",
-      scheme: "MemorialHillWeather",
-      export_method: "app-store"
-    )
+    ipa_path = nil
 
+    # 4. Build & Sign via Xcode Cloud-Managed Automatic Signing (with manual cert/sigh fallback)
+    begin
+      build_dir    = File.join(repo_root, "build")
+      FileUtils.mkdir_p(build_dir)
+      archive_path = File.join(build_dir, "MemorialHillWeatherGemini.xcarchive")
+      export_dir   = File.join(build_dir, "export")
+      export_plist = File.join(build_dir, "ExportOptions.plist")
+
+      File.write(export_plist, <<~PLIST)
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>method</key>
+          <string>app-store-connect</string>
+          <key>signingStyle</key>
+          <string>automatic</string>
+          <key>teamID</key>
+          <string>#{detected_team_id}</string>
+          <key>destination</key>
+          <string>export</string>
+        </dict>
+        </plist>
+      PLIST
+
+      sh(
+        "xcodebuild", "archive",
+        "-project", xcodeproj,
+        "-scheme", "MemorialHillWeatherGemini",
+        "-configuration", "Release",
+        "-destination", "generic/platform=iOS",
+        "-archivePath", archive_path,
+        "DEVELOPMENT_TEAM=#{detected_team_id}",
+        "CODE_SIGN_STYLE=Automatic",
+        "-allowProvisioningUpdates",
+        "-authenticationKeyPath", key_path,
+        "-authenticationKeyID", key_id,
+        "-authenticationKeyIssuerID", issuer_id
+      )
+
+      sh(
+        "xcodebuild", "-exportArchive",
+        "-archivePath", archive_path,
+        "-exportPath", export_dir,
+        "-exportOptionsPlist", export_plist,
+        "-allowProvisioningUpdates",
+        "-authenticationKeyPath", key_path,
+        "-authenticationKeyID", key_id,
+        "-authenticationKeyIssuerID", issuer_id
+      )
+
+      ipa_path = Dir[File.join(export_dir, "*.ipa")].first
+      raise "No IPA exported" unless ipa_path
+    rescue => auto_err
+      UI.important("Automatic signing fallback (#{auto_err.message}) — switching to Fastlane cert/sigh...")
+      cert(api_key: api_key)
+      active_cert_id = lane_context[SharedValues::CERT_CERTIFICATE_ID]
+      profile_path = sigh(api_key: api_key, app_identifier: APP_BUNDLE_ID, cert_id: active_cert_id, force: true)
+      profile_data = Plist.parse_xml(`security cms -D -i "#{profile_path}"`)
+      detected_team_id = profile_data["TeamIdentifier"].first if detected_team_id.empty?
+      profile_name     = profile_data["Name"]
+
+      update_code_signing_settings(
+        use_automatic_signing: false,
+        path: xcodeproj,
+        targets: ["MemorialHillWeatherGemini"],
+        team_id: detected_team_id,
+        bundle_identifier: APP_BUNDLE_ID,
+        code_sign_identity: "Apple Distribution",
+        profile_name: profile_name
+      )
+
+      ipa_path = build_app(
+        project: xcodeproj,
+        scheme: "MemorialHillWeatherGemini",
+        export_method: "app-store",
+        export_options: {
+          signingStyle: "manual",
+          teamID: detected_team_id,
+          provisioningProfiles: { APP_BUNDLE_ID => profile_name }
+        }
+      )
+    end
+
+    # 5. Upload IPA to TestFlight
     upload_to_testflight(
       api_key: api_key,
+      ipa: ipa_path,
+      app_identifier: APP_BUNDLE_ID,
       skip_waiting_for_build_processing: false,
-      distribute_external: true,
-      groups: ["Backyard Testers"],
-      testers: ["jeffrey.x.parker@gmail.com"],
-      notify_external_testers: true,
-      changelog: "Memorial Hill Weather iOS App - Single-location backyard station UI with multi-model selector."
+      changelog: "Memorial Hill Weather (Gemini) - Backyard station iOS app with forecast model selector."
     )
 
-    # Ensure jeffrey.x.parker@gmail.com is explicitly invited to TestFlight
-    sh("fastlane pilot add jeffrey.x.parker@gmail.com -a com.jeffreyparker.memorialhillweather -g 'Backyard Testers' || true")
+    # 6. Invite jeffrey.x.parker@gmail.com to TestFlight
+    fresh_token = Spaceship::ConnectAPI::Token.from(hash: api_key).text
+    _, groups_res = asc_request(:get, "/v1/apps/#{app_id}/betaGroups", fresh_token)
+    groups = groups_res["data"] || []
+
+    internal_group = groups.find { |g| g.dig("attributes", "isInternalGroup") == true }
+    unless internal_group
+      _, created_grp = asc_request(:post, "/v1/betaGroups", fresh_token, {
+        data: {
+          type: "betaGroups",
+          attributes: { name: "Memorial Hill Internal", isInternalGroup: true, hasAccessToAllBuilds: true },
+          relationships: { app: { data: { type: "apps", id: app_id } } }
+        }
+      })
+      internal_group = created_grp["data"]
+    end
+
+    invited = false
+    if internal_group
+      grp_id = internal_group["id"]
+      t_code, _ = asc_request(:post, "/v1/betaTesters", fresh_token, {
+        data: {
+          type: "betaTesters",
+          attributes: { email: TESTER_EMAIL, firstName: "Jeff", lastName: "Parker" },
+          relationships: { betaGroups: { data: [{ type: "betaGroups", id: grp_id }] } }
+        }
+      })
+      if t_code < 300
+        invited = true
+        UI.success("Instant Internal TestFlight invite sent to #{TESTER_EMAIL}!")
+      else
+        _, ex_res = asc_request(:get, "/v1/betaTesters?filter[email]=#{URI.encode_www_form_component(TESTER_EMAIL)}", fresh_token)
+        ex_tester = (ex_res["data"] || []).first
+        if ex_tester
+          r_code, _ = asc_request(:post, "/v1/betaGroups/#{grp_id}/relationships/betaTesters", fresh_token, {
+            data: [{ type: "betaTesters", id: ex_tester["id"] }]
+          })
+          invited = (r_code < 300)
+          UI.success("Assigned #{TESTER_EMAIL} to Internal TestFlight group!") if invited
+        end
+      end
+    end
+
+    unless invited
+      ext_group = groups.find { |g| g.dig("attributes", "isInternalGroup") == false }
+      unless ext_group
+        _, created_ext = asc_request(:post, "/v1/betaGroups", fresh_token, {
+          data: {
+            type: "betaGroups",
+            attributes: { name: "Backyard Testers", isInternalGroup: false },
+            relationships: { app: { data: { type: "apps", id: app_id } } }
+          }
+        })
+        ext_group = created_ext["data"]
+      end
+      if ext_group
+        asc_request(:post, "/v1/betaTesters", fresh_token, {
+          data: {
+            type: "betaTesters",
+            attributes: { email: TESTER_EMAIL, firstName: "Jeff", lastName: "Parker" },
+            relationships: { betaGroups: { data: [{ type: "betaGroups", id: ext_group["id"] }] } }
+          }
+        })
+        UI.success("External TestFlight invite queued for #{TESTER_EMAIL}!")
+      end
+    end
   end
 end
