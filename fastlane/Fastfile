@@ -8,7 +8,7 @@ require 'plist'
 
 default_platform(:ios)
 
-APP_BUNDLE_ID = "com.jeffreyparker.memorialhillweathergemini"
+APP_BUNDLE_ID = "com.jeffparker.memorialhillweathergemini"
 APP_NAME      = "Memorial Hill Weather (Gemini)"
 TESTER_EMAIL  = "jeffrey.x.parker@gmail.com"
 

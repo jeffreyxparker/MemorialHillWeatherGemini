@@ -1,6 +1,6 @@
 name: MemorialHillWeatherGemini
 options:
-  bundleIdPrefix: com.jeffreyparker
+  bundleIdPrefix: com.jeffparker
   deploymentTarget:
     iOS: "17.0"
 targets:
@@ -11,7 +11,7 @@ targets:
       - MemorialHillWeather
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.jeffreyparker.memorialhillweathergemini
+        PRODUCT_BUNDLE_IDENTIFIER: com.jeffparker.memorialhillweathergemini
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
